@@ -6,8 +6,12 @@ import android.net.Uri;
 import android.os.SystemClock;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.net.CookieHandler;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -21,6 +25,10 @@ public class TtcWorker {
         void onFinished(String reason);
     }
 
+    private static final String BASE_URL = "https://tuongtaccheo.com";
+    private static final Pattern IDPOST_PATTERN = Pattern.compile("\"idpost\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern UID_PATTERN = Pattern.compile("\"uid\"\\s*:\\s*\"([^\"]+)\"");
+
     private final Context context;
     private final String token;
     private final boolean isVip;
@@ -30,10 +38,18 @@ public class TtcWorker {
 
     public TtcWorker(Context context, String token, boolean isVip, int delaySec, Listener listener) {
         this.context = context.getApplicationContext();
-        this.token = token.trim();
+        this.token = token == null ? "" : token.trim();
         this.isVip = isVip;
         this.delaySec = Math.max(2, delaySec);
         this.listener = listener;
+        ensureCookieManager();
+    }
+
+    private void ensureCookieManager() {
+        if (CookieHandler.getDefault() == null) {
+            CookieManager manager = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
+            CookieHandler.setDefault(manager);
+        }
     }
 
     public void stop() {
@@ -46,25 +62,36 @@ public class TtcWorker {
 
     public void runLoop() {
         try {
-            listener.onLog("Đang đăng nhập token TTC...");
-            String loginResp = httpGet("https://tuongtaccheo.com/logintoken.php?access_token=" + urlEncode(token));
-            if (loginResp == null || !loginResp.contains("\"status\":\"success\"")) {
-                listener.onFinished("Token không hợp lệ hoặc đăng nhập thất bại.");
+            if (token.isEmpty()) {
+                listener.onFinished("Token trống. Vui lòng nhập token TTC.");
                 return;
             }
+
+            listener.onLog("Đang đăng nhập token TTC...");
+            String loginUrl = BASE_URL + "/logintoken.php?access_token=" + urlEncode(token);
+            String loginResp = httpGet(loginUrl);
+
+            if (!isLoginSuccess(loginResp)) {
+                String detail = (loginResp == null || loginResp.trim().isEmpty())
+                        ? "Không nhận được phản hồi từ máy chủ."
+                        : truncate(loginResp.trim(), 120);
+                listener.onFinished("Token không hợp lệ hoặc đăng nhập thất bại (" + detail + ")");
+                return;
+            }
+
             listener.onLog("Đăng nhập thành công. Bắt đầu lấy job...");
 
             int doneCount = 0;
             while (running) {
                 String jobUrl = isVip
-                        ? "https://tuongtaccheo.com/tiktok/kiemtien/subcheo/getpost.php"
-                        : "https://tuongtaccheo.com/tiktok/kiemtien/subcheo/getpost.php";
+                        ? BASE_URL + "/tiktok/kiemtien/subcheo/getpost.php"
+                        : BASE_URL + "/tiktok/kiemtien/subcheo/getpost.php";
                 String jobsResp = httpGet(jobUrl);
                 List<String> uids = extractUids(jobsResp);
 
                 if (uids.isEmpty()) {
                     listener.onLog("Chưa có job mới, đợi 6 giây...");
-                    sleepInterruptible(6000);
+                    sleepInterruptible(6000L);
                     continue;
                 }
 
@@ -83,19 +110,21 @@ public class TtcWorker {
 
                     long deadline = SystemClock.elapsedRealtime() + 9000L;
                     while (running && !svc.isFollowClicked() && SystemClock.elapsedRealtime() < deadline) {
-                        SystemClock.sleep(250);
+                        SystemClock.sleep(250L);
                     }
                     svc.disarmFollowAction();
 
                     if (!running) break;
 
                     if (svc.isFollowClicked()) {
-                        SystemClock.sleep(1200);
-                        String nhanUrl = "https://tuongtaccheo.com/tiktok/kiemtien/subcheo/nhantien.php?id=" + urlEncode(uid);
+                        SystemClock.sleep(1200L);
+                        String nhanUrl = BASE_URL + "/tiktok/kiemtien/subcheo/nhantien.php?id=" + urlEncode(uid);
                         String nhanResp = httpGet(nhanUrl);
                         doneCount++;
-                        boolean ok = nhanResp != null && (nhanResp.contains("200") || nhanResp.toLowerCase().contains("success"));
-                        listener.onLog("Job #" + doneCount + " (" + uid + "): " + (ok ? "Nhận tiền OK" : "Đã follow, chờ duyệt"));
+                        boolean ok = nhanResp != null
+                                && (nhanResp.contains("200") || nhanResp.toLowerCase().contains("success"));
+                        listener.onLog("Job #" + doneCount + " (" + uid + "): "
+                                + (ok ? "Nhận tiền OK" : "Đã follow, chờ duyệt"));
                     } else {
                         listener.onLog("Bỏ qua " + uid + " (không tìm thấy nút Follow)");
                     }
@@ -107,6 +136,14 @@ public class TtcWorker {
         } catch (Exception e) {
             listener.onFinished("Lỗi: " + e.getMessage());
         }
+    }
+
+    private boolean isLoginSuccess(String resp) {
+        if (resp == null || resp.isEmpty()) return false;
+        String normalized = resp.replaceAll("\\s+", "").toLowerCase();
+        return normalized.contains("\"status\":\"success\"")
+                || normalized.contains("\"success\":true")
+                || normalized.contains("đăngnhậpthànhcông");
     }
 
     private void openTikTokProfile(String uidOrUser) {
@@ -121,13 +158,13 @@ public class TtcWorker {
         List<String> list = new ArrayList<>();
         if (json == null || json.isEmpty()) return list;
 
-        Matcher m1 = Pattern.compile("\"idpost\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+        Matcher m1 = IDPOST_PATTERN.matcher(json);
         while (m1.find()) {
             list.add(m1.group(1));
         }
         if (!list.isEmpty()) return list;
 
-        Matcher m2 = Pattern.compile("\"uid\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+        Matcher m2 = UID_PATTERN.matcher(json);
         while (m2.find()) {
             list.add(m2.group(1));
         }
@@ -143,12 +180,15 @@ public class TtcWorker {
             conn.setConnectTimeout(10000);
             conn.setReadTimeout(10000);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
 
             int code = conn.getResponseCode();
-            BufferedReader br = new BufferedReader(new InputStreamReader(
-                    code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream(),
-                    StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
+            BufferedReader br = new BufferedReader(
+                    new InputStreamReader(
+                            code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream(),
+                            StandardCharsets.UTF_8),
+                    2048);
+            StringBuilder sb = new StringBuilder(256);
             String line;
             while ((line = br.readLine()) != null) {
                 sb.append(line);
@@ -164,16 +204,20 @@ public class TtcWorker {
 
     private String urlEncode(String s) {
         try {
-            return java.net.URLEncoder.encode(s, "UTF-8");
+            return URLEncoder.encode(s, "UTF-8");
         } catch (Exception e) {
             return s;
         }
     }
 
+    private String truncate(String s, int maxLen) {
+        return s.length() <= maxLen ? s : s.substring(0, maxLen) + "...";
+    }
+
     private void sleepInterruptible(long ms) {
         long end = SystemClock.elapsedRealtime() + ms;
         while (running && SystemClock.elapsedRealtime() < end) {
-            SystemClock.sleep(200);
+            SystemClock.sleep(200L);
         }
     }
 }
