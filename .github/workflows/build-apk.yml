@@ -1,1295 +1,250 @@
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.CookieHandler;
-import java.net.CookieManager;
-import java.net.CookiePolicy;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+package com.kiendaik.ttc;
+
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Scanner;
-import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-import javax.xml.parsers.DocumentBuilder;
-import javax.xml.parsers.DocumentBuilderFactory;
-import org.w3c.dom.Document;
-import org.w3c.dom.Element;
-import org.w3c.dom.Node;
-import org.w3c.dom.NodeList;
 
-public class T7 {
+public class TikTokFollowAccessibilityService extends AccessibilityService {
 
-    // ========== MAU CLI ==========
-    static final String R = "\033[31m";
-    static final String G = "\033[32m";
-    static final String Y = "\033[33m";
-    static final String B = "\033[34m";
-    static final String P = "\033[35m";
-    static final String C = "\033[36m";
-    static final String W = "\033[37m";
-    static final String LR = "\033[91m";
-    static final String LG = "\033[92m";
-    static final String LY = "\033[93m";
-    static final String LB = "\033[94m";
-    static final String LP = "\033[95m";
-    static final String LC = "\033[96m";
-    static final String BOLD = "\033[1m";
-    static final String RESET = "\033[0m";
+    public static final String RESULT_CLICKED = "clicked";
+    public static final String RESULT_ALREADY_FOLLOWED = "already_followed";
+    public static final String RESULT_NOT_FOUND = "not_found";
+    public static final String RESULT_NO_ROOT = "no_root";
 
-    static final String CONFIG_FILE = "config_ttc.json";
-    static final String BASE_URL = "https://tuongtaccheo.com";
-    static final String ADB_PATH = "/data/data/com.termux/files/usr/bin/adb";
-    static final String DUMP_REMOTE_PATH = "/sdcard/ui_dump.xml";
-    static final String DUMP_LOCAL_PATH = "./ui_dump.xml";
+    private static volatile TikTokFollowAccessibilityService instance;
 
-    static final String TIKTOK_VN_PKG = "com.ss.android.ugc.trill";
-    static final String TIKTOK_GLOBAL_PKG = "com.zhiliaoapp.musically";
-    static final int FIRST_JOB_WAIT_SECONDS = 45;
+    private static final List<String> ALREADY_FOLLOWED_TEXTS = Arrays.asList(
+            "đang theo dõi", "following", "bạn bè"
+    );
+    private static final List<String> FOLLOW_TEXTS = Arrays.asList(
+            "follow", "theo dõi"
+    );
 
-    static final String USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-    static boolean adbConnected = false;
-    static final Scanner SCANNER = new Scanner(System.in);
+    public static TikTokFollowAccessibilityService getInstance() {
+        return instance;
+    }
 
-    static class Endpoint {
-        final String name;
-        final String label;
-        final String getJobsUrl;
-        final String claimUrl;
+    public static boolean isServiceEnabled() {
+        return instance != null;
+    }
 
-        Endpoint(String name, String label, String getJobsUrl, String claimUrl) {
-            this.name = name;
-            this.label = label;
-            this.getJobsUrl = getJobsUrl;
-            this.claimUrl = claimUrl;
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        instance = this;
+    }
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        // Có thể bắt sự kiện thay đổi cửa sổ/nội dung nếu cần mở rộng
+    }
+
+    @Override
+    public void onInterrupt() {
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        if (instance == this) {
+            instance = null;
         }
     }
 
-    static final Map<String, Endpoint> ENDPOINTS = new HashMap<>();
-
-    static {
-        ENDPOINTS.put("vip", new Endpoint(
-                "Follow VIP",
-                "VIP",
-                BASE_URL + "/tiktok/kiemtien/subcheovip/getpost.php",
-                BASE_URL + "/tiktok/kiemtien/subcheovip/nhantien.php"
-        ));
-        ENDPOINTS.put("normal", new Endpoint(
-                "Follow Thường",
-                "THƯỜNG",
-                BASE_URL + "/tiktok/kiemtien/subcheo/getpost.php",
-                BASE_URL + "/tiktok/kiemtien/subcheo/nhantien.php"
-        ));
+    public boolean pressBackAction() {
+        return performGlobalAction(GLOBAL_ACTION_BACK);
     }
 
-    static class NodeMatch {
-        final String text;
-        final String contentDesc;
-        final String bounds;
-        final int[] center;
-        final boolean clickable;
-        final boolean usedParent;
-
-        NodeMatch(String text, String contentDesc, String bounds, int[] center, boolean clickable, boolean usedParent) {
-            this.text = text;
-            this.contentDesc = contentDesc;
-            this.bounds = bounds;
-            this.center = center;
-            this.clickable = clickable;
-            this.usedParent = usedParent;
+    /**
+     * Tìm và bấm nút Follow / Theo dõi trên màn hình hiện tại, sau đó Back 1 lần.
+     */
+    public String findAndClickFollow() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) {
+            return RESULT_NO_ROOT;
         }
-    }
 
-    static class JobItem {
-        final String id;
-        final String uid;
-        final String link;
-
-        JobItem(String id, String uid, String link) {
-            this.id = id;
-            this.uid = uid;
-            this.link = link;
-        }
-    }
-
-    static class LoginResult {
-        final boolean ok;
-        final String phpSessId;
-        final String username;
-        final long balance;
-
-        LoginResult(boolean ok, String phpSessId, String username, long balance) {
-            this.ok = ok;
-            this.phpSessId = phpSessId;
-            this.username = username;
-            this.balance = balance;
-        }
-    }
-
-    // ========== UI HELPERS ==========
-
-    static void clearScreen() {
         try {
-            if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
-                new ProcessBuilder("cmd", "/c", "cls").inheritIO().start().waitFor();
-            } else {
-                System.out.print("\033[H\033[2J");
-                System.out.flush();
+            List<AccessibilityNodeInfo> allNodes = new ArrayList<>();
+            collectNodes(root, allNodes);
+
+            AccessibilityNodeInfo targetToClick = null;
+
+            for (AccessibilityNodeInfo node : allNodes) {
+                String text = safeLower(node.getText());
+                String desc = safeLower(node.getContentDescription());
+
+                boolean isAlready = matchesExact(text, ALREADY_FOLLOWED_TEXTS)
+                        || matchesExact(desc, ALREADY_FOLLOWED_TEXTS);
+                if (isAlready) {
+                    sleepQuiet(800);
+                    pressBackAction();
+                    return RESULT_ALREADY_FOLLOWED;
+                }
+
+                boolean isFollow = matchesExact(text, FOLLOW_TEXTS)
+                        || matchesExact(desc, FOLLOW_TEXTS);
+                if (isFollow && targetToClick == null) {
+                    targetToClick = resolveClickableNode(node);
+                }
             }
-        } catch (Exception ignored) {
+
+            if (targetToClick == null) {
+                return RESULT_NOT_FOUND;
+            }
+
+            boolean clicked = performNodeClick(targetToClick);
+            if (clicked) {
+                sleepQuiet(1000);
+                pressBackAction();
+                return RESULT_CLICKED;
+            }
+            return RESULT_NOT_FOUND;
+        } finally {
+            recycleQuiet(root);
         }
     }
 
-    static void banner() {
-        clearScreen();
-        System.out.println(LC + BOLD +
-                "\n  ╔══════════════════════════════════════════════════════════════╗" +
-                "\n  ║   ██╗  ██╗ ████████╗ ██████╗  ██████╗ ██╗                   ║" +
-                "\n  ║   ██║ ██╔╝ ╚══██╔══╝██╔═══██╗██╔═══██╗██║                   ║" +
-                "\n  ║   █████╔╝     ██║   ██║   ██║██║   ██║██║                   ║" +
-                "\n  ║   ██╔═██╗     ██║   ██║   ██║██║   ██║██║                   ║" +
-                "\n  ║   ██║  ██╗    ██║   ╚██████╔╝╚██████╔╝███████╗              ║" +
-                "\n  ║   ╚═╝  ╚═╝    ╚═╝    ╚═════╝  ╚═════╝ ╚══════╝              ║" +
-                "\n  ║                                                              ║" +
-                "\n  ║  ★ FIRST FORCE STOP + 45S WARMUP + FOLLOW + TTC MERGED ★     ║" +
-                "\n  ╚══════════════════════════════════════════════════════════════╝" + RESET);
-    }
-
-    static void sleepSeconds(double sec) {
-        if (sec <= 0) {
+    private void collectNodes(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
+        if (node == null) {
             return;
         }
-        try {
-            Thread.sleep((long) (sec * 1000L));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        }
-    }
-
-    static void countdown(int seconds, String msg) {
-        try {
-            for (int i = seconds; i > 0; i--) {
-                System.out.print("\r" + LY + "[⏳] " + msg + ": " + LP + BOLD + i + "s" + RESET + Y + " ...          ");
-                System.out.flush();
-                Thread.sleep(1000L);
-            }
-            System.out.print("\r" + " ".repeat(65) + "\r");
-            System.out.flush();
-        } catch (InterruptedException e) {
-            System.out.print("\r" + " ".repeat(65) + "\r");
-            System.out.flush();
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        }
-    }
-
-    static String promptLine(String prompt) {
-        System.out.print(prompt);
-        System.out.flush();
-        if (!SCANNER.hasNextLine()) {
-            return "";
-        }
-        return SCANNER.nextLine().trim();
-    }
-
-    // ========== ADB & SHELL HELPERS ==========
-
-    static String runShell(String command) {
-        try {
-            ProcessBuilder pb = new ProcessBuilder("sh", "-c", command);
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            String out = readStream(p.getInputStream());
-            p.waitFor(30, TimeUnit.SECONDS);
-            return out.trim();
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    static String[] runAdb(List<String> args, int timeoutSec) {
-        List<String> cmd = new ArrayList<>();
-        cmd.add(ADB_PATH);
-        cmd.addAll(args);
-        try {
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            Process p = pb.start();
-            boolean finished = p.waitFor(timeoutSec, TimeUnit.SECONDS);
-            if (!finished) {
-                p.destroyForcibly();
-                return new String[]{"", "TIMEOUT"};
-            }
-            String out = readStream(p.getInputStream()).trim();
-            String err = readStream(p.getErrorStream()).trim();
-            return new String[]{out, err};
-        } catch (Exception e) {
-            return new String[]{"", e.getMessage() != null ? e.getMessage() : ""};
-        }
-    }
-
-    static String readStream(InputStream is) throws IOException {
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                sb.append(line).append('\n');
+        out.add(node);
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                collectNodes(child, out);
             }
         }
-        return sb.toString();
     }
 
-    static boolean isDeviceConnected() {
-        String out = runAdb(List.of("devices"), 15)[0];
-        for (String raw : out.split("\\R")) {
-            String line = raw.trim();
-            if (line.isEmpty() || line.startsWith("List of devices")) {
-                continue;
-            }
-            String[] parts = line.split("\\s+");
-            if (parts.length == 2 && "device".equals(parts[1])) {
-                return true;
-            }
+    private AccessibilityNodeInfo resolveClickableNode(AccessibilityNodeInfo node) {
+        if (node.isClickable()) {
+            return node;
         }
-        return false;
+        AccessibilityNodeInfo parent = node.getParent();
+        int depth = 0;
+        while (parent != null && depth < 6) {
+            if (parent.isClickable()) {
+                return parent;
+            }
+            parent = parent.getParent();
+            depth++;
+        }
+        return node;
     }
 
-    static boolean checkAdbConnection() {
-        if (!new File(ADB_PATH).exists()) {
-            adbConnected = false;
-            return false;
-        }
-        adbConnected = isDeviceConnected();
-        return adbConnected;
-    }
-
-    static boolean connectAdbManual() {
-        System.out.println("\n" + LC + BOLD + "=== KẾT NỐI ADB ===" + RESET);
-
-        if (isDeviceConnected()) {
-            String devices = runAdb(List.of("devices"), 15)[0];
-            System.out.println(LG + "[+] Đã phát hiện thiết bị đang kết nối sẵn:" + RESET + "\n" + devices);
-            String redo = promptLine(LY + "Nhấn ENTER để dùng luôn, hoặc gõ 'r' để kết nối lại: " + RESET).toLowerCase(Locale.ROOT);
-            if (!"r".equals(redo)) {
-                adbConnected = true;
-                return true;
-            }
-        }
-
-        System.out.println(LY + "[*] Khởi động ADB Server..." + RESET);
-        runAdb(List.of("kill-server"), 15);
-        runAdb(List.of("start-server"), 15);
-
-        System.out.println("\n" + LY + "--- BƯỚC 1: GHÉP NỐI (ENTER để bỏ qua nếu đã pair) ---" + RESET);
-        String portPair = promptLine(LY + "Nhập Port ghép nối (5 số): " + RESET);
-        if (!portPair.isEmpty()) {
-            String codePair = promptLine(LY + "Nhập Mã ghép nối (6 số): " + RESET);
-            if (!codePair.isEmpty()) {
-                String[] res = runAdb(List.of("pair", "127.0.0.1:" + portPair, codePair), 20);
-                System.out.println(LG + "[+] " + (res[0].isEmpty() ? res[1] : res[0]) + RESET);
-            }
-        }
-
-        System.out.println("\n" + LY + "--- BƯỚC 2: KẾT NỐI ---" + RESET);
-        String portConn = promptLine(LY + "Nhập Port kết nối (5 số): " + RESET);
-        if (portConn.isEmpty()) {
-            System.out.println(LR + "[-] Chưa nhập port kết nối" + RESET);
-            return false;
-        }
-
-        String[] res = runAdb(List.of("connect", "127.0.0.1:" + portConn), 20);
-        System.out.println(LG + "[+] " + (res[0].isEmpty() ? res[1] : res[0]) + RESET);
-
-        String devices = runAdb(List.of("devices"), 15)[0];
-        System.out.println("\n" + LY + "DANH SÁCH THIẾT BỊ:" + RESET + "\n" + devices);
-
-        adbConnected = isDeviceConnected();
-        if (adbConnected) {
-            System.out.println(LG + "✅ KẾT NỐI THÀNH CÔNG!" + RESET);
+    private boolean performNodeClick(AccessibilityNodeInfo node) {
+        if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             return true;
         }
-        System.out.println(LR + "❌ KẾT NỐI THẤT BẠI!" + RESET);
-        return false;
-    }
-
-    // ========== DUMP XML + TIM NUT FOLLOW ==========
-
-    static void cleanupDumpFiles() {
-        try {
-            Files.deleteIfExists(Paths.get(DUMP_LOCAL_PATH));
-        } catch (IOException ignored) {
-        }
-    }
-
-    static String dumpUi(double delaySeconds, int retries, double retryDelay) {
-        sleepSeconds(delaySeconds);
-
-        for (int attempt = 1; attempt <= retries; attempt++) {
-            String[] res = runAdb(List.of("shell", "uiautomator", "dump", DUMP_REMOTE_PATH), 30);
-            String combined = (res[0] + " " + res[1]).toLowerCase(Locale.ROOT);
-            if (combined.contains("null root node") || combined.contains("error")) {
-                if (attempt < retries) {
-                    sleepSeconds(retryDelay);
-                    continue;
-                }
-                System.out.println("    [-] Dump giao diện thất bại");
-                return null;
-            }
-            break;
-        }
-
-        String[] pullRes = runAdb(List.of("pull", DUMP_REMOTE_PATH, DUMP_LOCAL_PATH), 30);
-        if (!new File(DUMP_LOCAL_PATH).exists()) {
-            System.out.println("    [-] Không kéo được file dump: " + pullRes[1]);
-            return null;
-        }
-        return DUMP_LOCAL_PATH;
-    }
-
-    static int[] parseBounds(String boundsStr) {
-        Matcher m = Pattern.compile("\\[(\\d+),(\\d+)]\\[(\\d+),(\\d+)]").matcher(boundsStr);
-        if (!m.find()) {
-            return null;
-        }
-        int x1 = Integer.parseInt(m.group(1));
-        int y1 = Integer.parseInt(m.group(2));
-        int x2 = Integer.parseInt(m.group(3));
-        int y2 = Integer.parseInt(m.group(4));
-        return new int[]{(x1 + x2) / 2, (y1 + y2) / 2};
-    }
-
-    static Element findClickableAncestor(Node node) {
-        Node cur = node.getParentNode();
-        while (cur != null) {
-            if (cur.getNodeType() == Node.ELEMENT_NODE) {
-                Element el = (Element) cur;
-                if ("true".equalsIgnoreCase(el.getAttribute("clickable"))) {
-                    return el;
-                }
-            }
-            cur = cur.getParentNode();
-        }
-        return null;
-    }
-
-    static List<NodeMatch> findNodesByText(String xmlPath, List<String> targetTexts, boolean exactMatch) {
-        List<NodeMatch> matches = new ArrayList<>();
-        List<String> targets = new ArrayList<>();
-        for (String t : targetTexts) {
-            targets.add(t.toLowerCase(Locale.ROOT).trim());
-        }
-
-        try {
-            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-            DocumentBuilder builder = factory.newDocumentBuilder();
-            Document doc = builder.parse(new File(xmlPath));
-            NodeList nodes = doc.getElementsByTagName("node");
-
-            for (int i = 0; i < nodes.getLength(); i++) {
-                Node rawNode = nodes.item(i);
-                if (rawNode.getNodeType() != Node.ELEMENT_NODE) {
-                    continue;
-                }
-                Element el = (Element) rawNode;
-                String text = el.getAttribute("text");
-                String desc = el.getAttribute("content-desc");
-                String bounds = el.getAttribute("bounds");
-                boolean clickable = "true".equalsIgnoreCase(el.getAttribute("clickable"));
-
-                String tl = text.toLowerCase(Locale.ROOT).trim();
-                String dl = desc.toLowerCase(Locale.ROOT).trim();
-
-                boolean isMatch;
-                if (exactMatch) {
-                    isMatch = targets.contains(tl);
-                } else {
-                    String hay = tl + " " + dl;
-                    isMatch = targets.stream().anyMatch(hay::contains);
-                }
-
-                if (!isMatch || bounds.isEmpty()) {
-                    continue;
-                }
-
-                String tapBounds = bounds;
-                boolean tapClickable = clickable;
-                boolean usedParent = false;
-
-                if (!clickable) {
-                    Element anc = findClickableAncestor(el);
-                    if (anc != null && !anc.getAttribute("bounds").isEmpty()) {
-                        tapBounds = anc.getAttribute("bounds");
-                        tapClickable = true;
-                        usedParent = true;
-                    }
-                }
-
-                int[] center = parseBounds(tapBounds);
-                if (center != null) {
-                    matches.add(new NodeMatch(text, desc, tapBounds, center, tapClickable, usedParent));
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return matches;
-    }
-
-    static boolean tap(int x, int y) {
-        System.out.println("    [*] Tap tại (" + x + ", " + y + ")...");
-        String err = runAdb(List.of("shell", "input", "tap", String.valueOf(x), String.valueOf(y)), 15)[1];
-        if (!err.isEmpty()) {
-            System.out.println("    [-] Lỗi tap: " + err);
+        Rect rect = new Rect();
+        node.getBoundsInScreen(rect);
+        if (rect.width() <= 0 || rect.height() <= 0) {
             return false;
         }
-        System.out.println("    " + LG + "[+] Đã tap" + RESET);
-        return true;
-    }
+        int cx = rect.centerX();
+        int cy = rect.centerY();
+        Path path = new Path();
+        path.moveTo(cx, cy);
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0, 80);
+        GestureDescription gesture = new GestureDescription.Builder()
+                .addStroke(stroke)
+                .build();
 
-    static boolean pressBack() {
-        System.out.println("    " + LC + "[*] Back lại 1 lần..." + RESET);
-        String err = runAdb(List.of("shell", "input", "keyevent", "4"), 15)[1];
-        if (!err.isEmpty()) {
-            System.out.println("    [-] Lỗi Back: " + err);
-            return false;
-        }
-        return true;
-    }
+        final boolean[] done = new boolean[]{false};
+        final boolean[] ok = new boolean[]{false};
 
-    static String findAndClickFollow() {
-        if (!adbConnected) {
-            return null;
-        }
-
-        System.out.println("    " + LY + "[*] Tìm nút Follow qua dump XML..." + RESET);
-        String xmlPath = dumpUi(0, 3, 1.5);
-        if (xmlPath == null) {
-            System.out.println("    " + LR + "[!] Không dump được UI — bỏ qua follow" + RESET);
-            return null;
-        }
-
-        try {
-            List<String> alreadyTexts = List.of("đang theo dõi", "following", "bạn bè");
-            List<String> followTexts = List.of("Follow", "Theo dõi");
-            List<String> allTargets = new ArrayList<>();
-            allTargets.addAll(followTexts);
-            allTargets.addAll(alreadyTexts);
-
-            List<NodeMatch> matches = findNodesByText(xmlPath, allTargets, true);
-            if (matches.isEmpty()) {
-                System.out.println("    " + LR + "[!] Không tìm thấy nút Follow trong XML" + RESET);
-                return null;
-            }
-
-            for (NodeMatch m : matches) {
-                if (alreadyTexts.contains(m.text.toLowerCase(Locale.ROOT).trim())) {
-                    System.out.println("    " + LY + "[!] Tài khoản này đã follow rồi!" + RESET);
-                    pressBack();
-                    return "already_followed";
-                }
-            }
-
-            List<NodeMatch> unfollowed = new ArrayList<>();
-            for (NodeMatch m : matches) {
-                if (!alreadyTexts.contains(m.text.toLowerCase(Locale.ROOT).trim())) {
-                    unfollowed.add(m);
-                }
-            }
-
-            if (unfollowed.isEmpty()) {
-                pressBack();
-                return "already_followed";
-            }
-
-            int x = unfollowed.get(0).center[0];
-            int y = unfollowed.get(0).center[1];
-            System.out.println("    " + LG + "[+] Tìm thấy Follow tại (" + x + ", " + y + ")" + RESET);
-            if (tap(x, y)) {
-                sleepSeconds(1.0);
-                pressBack();
-                return "true";
-            }
-            return "false";
-        } finally {
-            cleanupDumpFiles();
-        }
-    }
-
-    // ========== BUOC DUNG LAN DAU & MO TIKTOK ==========
-
-    static boolean forceStopTiktok(String packageName, double pause) {
-        String pkg = (packageName == null || packageName.isBlank()) ? TIKTOK_VN_PKG : packageName.trim();
-        System.out.println("    " + LY + "[*] Buộc dừng TikTok lần đầu (" + pkg + ")..." + RESET);
-        if (adbConnected) {
-            String err = runAdb(List.of("shell", "am", "force-stop", pkg), 15)[1];
-            if (err.isEmpty()) {
-                System.out.println("    " + LG + "[+] Đã buộc dừng " + pkg + RESET);
-                sleepSeconds(pause);
-                return true;
-            }
-            System.out.println("    " + LR + "[!] Lỗi force-stop qua ADB: " + err + RESET);
-        }
-
-        runShell("am force-stop \"" + pkg + "\" > /dev/null 2>&1");
-        sleepSeconds(pause);
-        return true;
-    }
-
-    static void launchTiktokApp(String packageName) {
-        String pkg = (packageName == null || packageName.isBlank()) ? TIKTOK_VN_PKG : packageName.trim();
-        if (adbConnected) {
-            runAdb(List.of("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"), 15);
-            sleepSeconds(2.0);
-            return;
-        }
-        runShell("monkey -p \"" + pkg + "\" -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1");
-        sleepSeconds(2.0);
-    }
-
-    static void openTiktok(String uidOrUsername, String packageName) {
-        String pkg = (packageName == null || packageName.isBlank()) ? TIKTOK_VN_PKG : packageName.trim();
-        if (uidOrUsername == null || uidOrUsername.isBlank()) {
-            launchTiktokApp(pkg);
-            return;
-        }
-
-        String name = uidOrUsername.trim().replaceFirst("^@+", "");
-        String uri = "snssdk1233://user/profile/" + name;
-
-        if (adbConnected) {
-            String[] res = runAdb(List.of(
-                    "shell", "am", "start",
-                    "-a", "android.intent.action.VIEW",
-                    "-d", uri,
-                    pkg
-            ), 20);
-            String combined = (res[0] + " " + res[1]).toLowerCase(Locale.ROOT);
-            if (combined.contains("error") || combined.contains("unable to resolve")) {
-                runAdb(List.of("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", uri), 20);
-            }
-            sleepSeconds(3.0);
-            return;
-        }
-
-        runShell("am start -a android.intent.action.VIEW -d \"" + uri + "\" \"" + pkg + "\" > /dev/null 2>&1");
-        sleepSeconds(2.0);
-    }
-
-    static String[] extractRealUid(Map<String, String> job) {
-        String realUid = firstNonEmpty(
-                job.get("username"),
-                job.get("nick"),
-                job.get("uid_tiktok"),
-                job.get("id_tiktok"),
-                job.get("uid")
-        );
-        String linkFull = firstNonEmpty(job.get("link"), job.get("chia_se"));
-        if ((realUid == null || realUid.isEmpty()) && linkFull != null && !linkFull.isEmpty()) {
-            Matcher m = Pattern.compile("tiktok\\.com/@([^/?]+)").matcher(linkFull);
-            if (m.find()) {
-                realUid = m.group(1);
-            }
-        }
-        return new String[]{realUid != null ? realUid : "", linkFull != null ? linkFull : ""};
-    }
-
-    static String firstNonEmpty(String... vals) {
-        if (vals == null) {
-            return "";
-        }
-        for (String v : vals) {
-            if (v != null && !v.trim().isEmpty()) {
-                return v.trim();
-            }
-        }
-        return "";
-    }
-
-    static boolean isNoJobMessage(String mess) {
-        String low = (mess == null ? "" : mess).toLowerCase(Locale.ROOT);
-        String[] keywords = {"hết nhiệm vụ", "hết job", "chưa có nhiệm vụ", "không có nhiệm vụ", "tạm hết"};
-        for (String k : keywords) {
-            if (low.contains(k)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // ========== NHE JSON & CONFIG HELPERS ==========
-
-    static String extractJsonString(String json, String key) {
-        if (json == null || key == null) {
-            return null;
-        }
-        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
-        Matcher m = p.matcher(json);
-        if (!m.find()) {
-            return null;
-        }
-        return unescapeJson(m.group(1));
-    }
-
-    static String extractJsonScalar(String json, String key) {
-        if (json == null || key == null) {
-            return null;
-        }
-        String str = extractJsonString(json, key);
-        if (str != null) {
-            return str;
-        }
-        Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?|true|false|null)");
-        Matcher m = p.matcher(json);
-        if (m.find()) {
-            return m.group(1);
-        }
-        return null;
-    }
-
-    static String unescapeJson(String s) {
-        return s.replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-                .replace("\\/", "/")
-                .replace("\\n", "\n")
-                .replace("\\r", "\r")
-                .replace("\\t", "\t");
-    }
-
-    static String escapeJson(String s) {
-        if (s == null) {
-            return "";
-        }
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
-    }
-
-    static List> parseJobArray(String body) {
-        if (body == null) {
-            return null;
-        }
-        String trimmed = body.trim();
-        if (!trimmed.startsWith("[")) {
-            return null;
-        }
-        List> list = new ArrayList<>();
-        int depth = 0;
-        int objStart = -1;
-        boolean inStr = false;
-        boolean esc = false;
-
-        for (int i = 0; i < trimmed.length(); i++) {
-            char c = trimmed.charAt(i);
-            if (esc) {
-                esc = false;
-                continue;
-            }
-            if (c == '\\' && inStr) {
-                esc = true;
-                continue;
-            }
-            if (c == '"') {
-                inStr = !inStr;
-                continue;
-            }
-            if (inStr) {
-                continue;
-            }
-            if (c == '{') {
-                if (depth == 0) {
-                    objStart = i;
-                }
-                depth++;
-            } else if (c == '}') {
-                depth--;
-                if (depth == 0 && objStart >= 0) {
-                    String objStr = trimmed.substring(objStart, i + 1);
-                    list.add(parseFlatJsonObject(objStr));
-                    objStart = -1;
-                }
-            }
-        }
-        return list;
-    }
-
-    static Map<String, String> parseFlatJsonObject(String objStr) {
-        Map<String, String> map = new LinkedHashMap<>();
-        Pattern p = Pattern.compile("\"((?:\\\\.|[^\"])*)\"\\s*:\\s*(?:\"((?:\\\\.|[^\"])*)\"|(-?\\d+(?:\\.\\d+)?|true|false|null))");
-        Matcher m = p.matcher(objStr);
-        while (m.find()) {
-            String k = unescapeJson(m.group(1));
-            String v = m.group(2) != null ? unescapeJson(m.group(2)) : m.group(3);
-            map.put(k, v);
-        }
-        return map;
-    }
-
-    static Map<String, String> loadConfig() {
-        File f = new File(CONFIG_FILE);
-        if (!f.exists()) {
-            return null;
-        }
-        try {
-            String content = Files.readString(f.toPath(), StandardCharsets.UTF_8);
-            Map<String, String> cfg = parseFlatJsonObject(content);
-            if (cfg.get("access_token") != null && !cfg.get("access_token").isEmpty()) {
-                return cfg;
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
-    }
-
-    static void saveConfig(Map<String, String> cfg) {
-        String json = "{\n" +
-                "    \"access_token\": \"" + escapeJson(cfg.getOrDefault("access_token", "")) + "\",\n" +
-                "    \"nick_chay\": \"" + escapeJson(cfg.getOrDefault("nick_chay", "")) + "\",\n" +
-                "    \"tiktok_pkg\": \"" + escapeJson(cfg.getOrDefault("tiktok_pkg", TIKTOK_VN_PKG)) + "\",\n" +
-                "    \"force_stop_before_job\": " + Boolean.parseBoolean(cfg.getOrDefault("force_stop_before_job", "true")) + ",\n" +
-                "    \"first_job_wait\": " + parseIntOrDefault(cfg.get("first_job_wait"), FIRST_JOB_WAIT_SECONDS) + ",\n" +
-                "    \"auto_follow\": " + Boolean.parseBoolean(cfg.getOrDefault("auto_follow", "true")) + ",\n" +
-                "    \"run_mode\": \"" + escapeJson(cfg.getOrDefault("run_mode", "vip_cycle")) + "\",\n" +
-                "    \"vip_recheck_cycles\": " + parseIntOrDefault(cfg.get("vip_recheck_cycles"), 5) + ",\n" +
-                "    \"job_delay\": " + parseIntOrDefault(cfg.get("job_delay"), 5) + ",\n" +
-                "    \"gom_xu\": " + parseIntOrDefault(cfg.get("gom_xu"), 8) + ",\n" +
-                "    \"max_errors\": " + parseIntOrDefault(cfg.get("max_errors"), 5) + "\n" +
-                "}\n";
-        try {
-            Files.writeString(Paths.get(CONFIG_FILE), json, StandardCharsets.UTF_8);
-            System.out.println(LG + "[✓] Đã lưu cấu hình thành công!" + RESET);
-        } catch (IOException e) {
-            System.out.println(LR + "[!] Không thể lưu file cấu hình: " + e.getMessage() + RESET);
-        }
-    }
-
-    static int parseIntOrDefault(String val, int def) {
-        if (val == null || val.isBlank()) {
-            return def;
-        }
-        try {
-            return Integer.parseInt(val.trim());
-        } catch (NumberFormatException e) {
-            return def;
-        }
-    }
-
-    static long parseLongOrDefault(String val, long def) {
-        if (val == null || val.isBlank()) {
-            return def;
-        }
-        try {
-            return Long.parseLong(val.trim());
-        } catch (NumberFormatException e) {
-            return def;
-        }
-    }
-
-    // ========== TTC API ==========
-
-    static String httpPostForm(String urlStr, Map<String, String> formData, String phpSessId, int timeoutMs) {
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(urlStr);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("User-Agent", USER_AGENT);
-            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
-            if (phpSessId != null && !phpSessId.isEmpty()) {
-                conn.setRequestProperty("Cookie", "PHPSESSID=" + phpSessId);
-            }
-
-            StringBuilder body = new StringBuilder();
-            for (Map.Entry<String, String> entry : formData.entrySet()) {
-                if (body.length() > 0) {
-                    body.append('&');
-                }
-                body.append(URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8));
-                body.append('=');
-                body.append(URLEncoder.encode(entry.getValue(), StandardCharsets.UTF_8));
-            }
-
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            }
-
-            String cookieHeader = conn.getHeaderField("Set-Cookie");
-            String newSess = phpSessId;
-            if (cookieHeader != null) {
-                Matcher m = Pattern.compile("PHPSESSID=([^;]+)").matcher(cookieHeader);
-                if (m.find()) {
-                    newSess = m.group(1);
-                }
-            }
-
-            String respText = readStream(conn.getInputStream());
-            return (newSess != null ? newSess : "") + "\n---\n" + respText;
-        } catch (Exception e) {
-            return null;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
-        }
-    }
-
-    static String httpGet(String urlStr, String phpSessId, int timeoutMs) {
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(urlStr);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
-            conn.setRequestProperty("User-Agent", USER_AGENT);
-            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
-            if (phpSessId != null && !phpSessId.isEmpty()) {
-                conn.setRequestProperty("Cookie", "PHPSESSID=" + phpSessId);
-            }
-            return readStream(conn.getInputStream());
-        } catch (Exception e) {
-            return null;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
-        }
-    }
-
-    static LoginResult getCookies(String accessToken) {
-        Map<String, String> form = new LinkedHashMap<>();
-        form.put("access_token", accessToken);
-        String raw = httpPostForm(BASE_URL + "/logintoken.php", form, null, 10000);
-        if (raw == null || !raw.contains("\n---\n")) {
-            return new LoginResult(false, null, null, 0);
-        }
-        String[] parts = raw.split("\n---\n", 2);
-        String sess = parts[0].trim();
-        String json = parts[1].trim();
-        String status = extractJsonString(json, "status");
-        if (!"success".equals(status)) {
-            return new LoginResult(false, null, null, 0);
-        }
-        String user = extractJsonString(json, "user");
-        long sodu = parseLongOrDefault(extractJsonScalar(json, "sodu"), 0L);
-        return new LoginResult(true, sess, user, sodu);
-    }
-
-    static String getJobsRaw(String phpSessId, String nickChay, String jobType) {
-        Endpoint ep = ENDPOINTS.getOrDefault(jobType, ENDPOINTS.get("normal"));
-        String url = ep.getJobsUrl;
-        if (nickChay != null && !nickChay.isEmpty()) {
-            url += "?nickchay=" + URLEncoder.encode(nickChay, StandardCharsets.UTF_8);
-        }
-        return httpGet(url, phpSessId, 10000);
-    }
-
-    static String claimCoinsRaw(String phpSessId, String idListStr, String nickChay, String jobType) {
-        Endpoint ep = ENDPOINTS.getOrDefault(jobType, ENDPOINTS.get("normal"));
-        Map<String, String> form = new LinkedHashMap<>();
-        form.put("id", idListStr);
-        if (nickChay != null && !nickChay.isEmpty()) {
-            form.put("nickchay", nickChay);
-        }
-        String raw = httpPostForm(ep.claimUrl, form, phpSessId, 15000);
-        if (raw == null || !raw.contains("\n---\n")) {
-            return null;
-        }
-        return raw.split("\n---\n", 2)[1].trim();
-    }
-
-    static long refreshBalance(String accessToken) {
-        LoginResult lr = getCookies(accessToken);
-        return lr.ok ? lr.balance : 0L;
-    }
-
-    // ========== MAIN ==========
-
-    public static void main(String[] args) {
-        CookieHandler.setDefault(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
-        banner();
-
-        System.out.println(LY + BOLD + "[*] KIỂM TRA KẾT NỐI ADB..." + RESET + "\n");
-        if (checkAdbConnection()) {
-            System.out.println(LG + "✅ ĐÃ KẾT NỐI ADB! Tự động buộc dừng lần đầu, chờ 45s job đầu & click Follow." + RESET);
-        } else {
-            System.out.println(LR + "❌ CHƯA KẾT NỐI ADB" + RESET);
-            String choice = promptLine(LC + "👉 Kết nối ADB ngay bây giờ? (y/n): " + RESET).toLowerCase(Locale.ROOT);
-            if ("y".equals(choice)) {
-                connectAdbManual();
-            } else {
-                adbConnected = false;
-            }
-        }
-
-        sleepSeconds(1.0);
-
-        Map<String, String> config = loadConfig();
-        if (config != null) {
-            System.out.println(LC + "──────────────────────────────────────────────────────────" + RESET);
-            System.out.println(LG + "[?] Tìm thấy cấu hình cũ:" + RESET);
-            String token = config.getOrDefault("access_token", "");
-            String masked = token.substring(0, Math.min(10, token.length()));
-            String runMode = config.getOrDefault("run_mode", "vip_cycle");
-            String modeDesc = switch (runMode) {
-                case "vip_first" -> "VIP -> Thường (có check lại VIP)";
-                case "normal_only" -> "Chỉ Thường";
-                default -> "Ưu tiên VIP -> hết chuyển Thường (xoay vòng)";
-            };
-            boolean fstop = Boolean.parseBoolean(config.getOrDefault("force_stop_before_job", "true"));
-            int firstWait = parseIntOrDefault(config.get("first_job_wait"), FIRST_JOB_WAIT_SECONDS);
-            boolean autoFollow = Boolean.parseBoolean(config.getOrDefault("auto_follow", "true"));
-
-            System.out.println("    • Access Token : " + LY + masked + "..." + RESET);
-            System.out.println("    • Nick Chạy    : " + LY + (config.getOrDefault("nick_chay", "").isEmpty() ? "Mặc định" : config.get("nick_chay")) + RESET);
-            System.out.println("    • App TikTok   : " + LY + config.getOrDefault("tiktok_pkg", TIKTOK_VN_PKG) + RESET);
-            System.out.println("    • Buộc dừng    : " + LY + (fstop ? "Bật (lần đầu)" : "Tắt") + RESET);
-            System.out.println("    • Chờ job đầu  : " + LY + firstWait + "s" + RESET);
-            System.out.println("    • Tự làm Job   : " + LY + (autoFollow ? "Bật" : "Tắt") + RESET);
-            System.out.println("    • Chế độ Job   : " + LY + modeDesc + RESET);
-            System.out.println("    • Delay / Gom  : " + LY + parseIntOrDefault(config.get("job_delay"), 5) + "s" + RESET + " / " + LY + parseIntOrDefault(config.get("gom_xu"), 8) + " job" + RESET);
-
-            String useOld = promptLine(LC + "[>] Dùng lại cấu hình này? (y/n): " + RESET).toLowerCase(Locale.ROOT);
-            if (!useOld.isEmpty() && !"y".equals(useOld)) {
-                config = null;
-            }
-        }
-
-        if (config == null) {
-            System.out.println(LC + "────────────────────── KHỞI TẠO CẤU HÌNH ──────────────────────" + RESET);
-            String accessToken = promptLine(LY + "[>] Nhập Access Token TTC: " + W);
-            if (accessToken.isEmpty()) {
-                System.out.println(LR + "[!] Access Token không được để trống!" + RESET);
-                return;
-            }
-            String nickChay = promptLine(LY + "[>] Nhập ID/Username TikTok chạy (trống = mặc định): " + W);
-
-            System.out.println(LC + "    1: TikTok VN (" + TIKTOK_VN_PKG + ") [Mặc định]" + RESET);
-            System.out.println(LC + "    2: TikTok Global (" + TIKTOK_GLOBAL_PKG + ")" + RESET);
-            String pkgChoice = promptLine(LY + "[>] Chọn bản TikTok [1/2 hoặc nhập tên package]: " + W);
-            String tiktokPkg;
-            if ("2".equals(pkgChoice)) {
-                tiktokPkg = TIKTOK_GLOBAL_PKG;
-            } else if (pkgChoice.isEmpty() || "1".equals(pkgChoice)) {
-                tiktokPkg = TIKTOK_VN_PKG;
-            } else {
-                tiktokPkg = pkgChoice;
-            }
-
-            String fsChoice = promptLine(LY + "[>] Buộc dừng TikTok lần đầu trước khi làm job? (y/n, mặc định y): " + W).toLowerCase(Locale.ROOT);
-            boolean forceStopBeforeJob = !"n".equals(fsChoice);
-
-            int firstJobWait = parseIntOrDefault(
-                    promptLine(LY + "[>] Thời gian chờ job lần đầu (giây, mặc định " + FIRST_JOB_WAIT_SECONDS + "): " + W),
-                    FIRST_JOB_WAIT_SECONDS
-            );
-            if (firstJobWait < 0) {
-                firstJobWait = FIRST_JOB_WAIT_SECONDS;
-            }
-
-            String afChoice = promptLine(LY + "[>] Tự động click Follow & Back qua ADB? (y/n, mặc định y): " + W).toLowerCase(Locale.ROOT);
-            boolean autoFollow = !"n".equals(afChoice);
-
-            System.out.println(LC + "    1: Ưu tiên VIP -> hết chuyển Thường (xoay vòng)" + RESET);
-            System.out.println(LC + "    2: VIP trước rồi Thường (check lại VIP sau N vòng Thường)" + RESET);
-            System.out.println(LC + "    3: Chỉ Thường" + RESET);
-            String mChoice = promptLine(LY + "[>] Chọn chế độ [1/2/3, mặc định 1]: " + W);
-            String runMode = switch (mChoice) {
-                case "2" -> "vip_first";
-                case "3" -> "normal_only";
-                default -> "vip_cycle";
-            };
-
-            int vipRecheckCycles = parseIntOrDefault(promptLine(LY + "[>] Số vòng Thường trước khi check lại VIP (mặc định 5): " + W), 5);
-            int jobDelay = parseIntOrDefault(promptLine(LY + "[>] Delay giữa các Job (giây, mặc định 5): " + W), 5);
-            int gomXu = parseIntOrDefault(promptLine(LY + "[>] Số job gom xu (1..8, mặc định 8): " + W), 8);
-            if (gomXu < 1 || gomXu > 8) {
-                gomXu = 8;
-            }
-            int maxErrors = parseIntOrDefault(promptLine(LY + "[>] Số lần lỗi liên tiếp để DỪNG (mặc định 5): " + W), 5);
-
-            config = new LinkedHashMap<>();
-            config.put("access_token", accessToken);
-            config.put("nick_chay", nickChay);
-            config.put("tiktok_pkg", tiktokPkg);
-            config.put("force_stop_before_job", String.valueOf(forceStopBeforeJob));
-            config.put("first_job_wait", String.valueOf(firstJobWait));
-            config.put("auto_follow", String.valueOf(autoFollow));
-            config.put("run_mode", runMode);
-            config.put("vip_recheck_cycles", String.valueOf(vipRecheckCycles));
-            config.put("job_delay", String.valueOf(jobDelay));
-            config.put("gom_xu", String.valueOf(gomXu));
-            config.put("max_errors", String.valueOf(maxErrors));
-            saveConfig(config);
-        }
-
-        String accessToken = config.getOrDefault("access_token", "");
-        String nickChay = config.getOrDefault("nick_chay", "");
-        String tiktokPkg = config.getOrDefault("tiktok_pkg", TIKTOK_VN_PKG);
-        boolean forceStopBeforeJob = Boolean.parseBoolean(config.getOrDefault("force_stop_before_job", "true"));
-        int firstJobWait = parseIntOrDefault(config.get("first_job_wait"), FIRST_JOB_WAIT_SECONDS);
-        boolean autoFollow = Boolean.parseBoolean(config.getOrDefault("auto_follow", "true"));
-        String runMode = config.getOrDefault("run_mode", "vip_cycle");
-        int vipRecheckCycles = parseIntOrDefault(config.get("vip_recheck_cycles"), 5);
-        int jobDelay = parseIntOrDefault(config.get("job_delay"), 5);
-        int gomXu = parseIntOrDefault(config.get("gom_xu"), 8);
-        int maxErrors = parseIntOrDefault(config.get("max_errors"), 5);
-
-        LoginResult login = getCookies(accessToken);
-        if (!login.ok || login.phpSessId == null || login.phpSessId.isEmpty()) {
-            System.out.println("\n" + LR + "[X] Đăng nhập thất bại. Kiểm tra Access Token!" + RESET);
+        mainHandler.post(() -> {
             try {
-                Files.deleteIfExists(Paths.get(CONFIG_FILE));
-            } catch (IOException ignored) {
+                ok[0] = dispatchGesture(gesture, new GestureResultCallback() {
+                    @Override
+                    public void onCompleted(GestureDescription gestureDescription) {
+                        synchronized (done) {
+                            ok[0] = true;
+                            done[0] = true;
+                            done.notifyAll();
+                        }
+                    }
+
+                    @Override
+                    public void onCancelled(GestureDescription gestureDescription) {
+                        synchronized (done) {
+                            done[0] = true;
+                            done.notifyAll();
+                        }
+                    }
+                }, mainHandler);
+                if (!ok[0]) {
+                    synchronized (done) {
+                        done[0] = true;
+                        done.notifyAll();
+                    }
+                }
+            } catch (Exception e) {
+                synchronized (done) {
+                    done[0] = true;
+                    done.notifyAll();
+                }
             }
-            return;
+        });
+
+        synchronized (done) {
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (!done[0] && System.currentTimeMillis() < deadline) {
+                try {
+                    done.wait(200L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
+        return ok[0];
+    }
 
-        String phpSessId = login.phpSessId;
-        String username = login.username != null ? login.username : "";
-        long totalXu = login.balance;
+    private boolean matchesExact(String val, List<String> targets) {
+        if (val == null || val.isEmpty()) {
+            return false;
+        }
+        for (String t : targets) {
+            if (val.equals(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-        String currentType = "normal_only".equals(runMode) ? "normal" : "vip";
-        int normalCyclesSinceVipCheck = 0;
-        boolean didInitialForceStop = false;
-        boolean didFirstJobWarmup = false;
+    private String safeLower(CharSequence cs) {
+        return cs == null ? "" : cs.toString().toLowerCase(Locale.ROOT).trim();
+    }
 
-        banner();
-        System.out.println(LC + "══════════════════════════════════════════════════════════" + RESET);
-        System.out.println(" " + LG + "[+] TÀI KHOẢN : " + LY + BOLD + username.toUpperCase(Locale.ROOT) + RESET);
-        System.out.println(" " + LG + "[+] SỐ DƯ      : " + LY + BOLD + String.format("%,d", totalXu) + " XU" + RESET);
-        System.out.println(" " + LG + "[+] MÔI TRƯỜNG : " + LP + (!nickChay.isEmpty() ? "Đa Luồng (" + nickChay + ")" : "Mặc Định") + RESET);
-        System.out.println(" " + LG + "[+] TIKTOK APP : " + LC + tiktokPkg + RESET);
-        System.out.println(" " + LG + "[+] BUỘC DỪNG  : " + (forceStopBeforeJob ? LG + "LẦN ĐẦU" : LY + "TẮT") + RESET);
-        System.out.println(" " + LG + "[+] CHỜ JOB 1  : " + LY + firstJobWait + "s" + RESET);
-        System.out.println(" " + LG + "[+] TỰ LÀM JOB : " + (autoFollow ? LG + "BẬT" : LY + "TẮT") + RESET);
-        System.out.println(" " + LG + "[+] CHẾ ĐỘ     : " + LC + runMode + RESET);
-        System.out.println(" " + LG + "[+] ADB        : " + (adbConnected ? LG + "ĐÃ KẾT NỐI" : LY + "CHƯA KẾT NỐI") + RESET);
-        System.out.println(LC + "══════════════════════════════════════════════════════════" + RESET + "\n");
-
-        int consecutiveErrors = 0;
-        int totalSuccessJobs = 0;
-        int vipSuccessJobs = 0;
-        int normalSuccessJobs = 0;
-        Map<String, List<JobItem>> failedQueues = new HashMap<>();
-        failedQueues.put("vip", new ArrayList<>());
-        failedQueues.put("normal", new ArrayList<>());
-
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> cleanupDumpFiles()));
-
+    private void sleepQuiet(long ms) {
         try {
-            while (true) {
-                if ("vip_first".equals(runMode)
-                        && "normal".equals(currentType)
-                        && vipRecheckCycles > 0
-                        && normalCyclesSinceVipCheck >= vipRecheckCycles) {
-                    System.out.println(LC + "[↻] Đã chạy " + normalCyclesSinceVipCheck + " vòng Thường, kiểm tra lại VIP..." + RESET);
-                    currentType = "vip";
-                    normalCyclesSinceVipCheck = 0;
-                }
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
 
-                Endpoint ep = ENDPOINTS.getOrDefault(currentType, ENDPOINTS.get("normal"));
-                String typeLabel = ep.label;
-                String typeName = ep.name;
-
-                List> jobs;
-                if (!failedQueues.get(currentType).isEmpty()) {
-                    System.out.println(LY + "[↻] Chạy lại " + failedQueues.get(currentType).size() + " job [" + typeLabel + "] lỗi..." + RESET);
-                    jobs = new ArrayList<>();
-                    for (JobItem item : failedQueues.get(currentType)) {
-                        Map<String, String> m = new HashMap<>();
-                        m.put("idpost", item.id);
-                        m.put("username", item.uid);
-                        m.put("link", item.link);
-                        jobs.add(m);
-                    }
-                    failedQueues.get(currentType).clear();
-                } else {
-                    System.out.println(LP + "[*] Đang quét nhiệm vụ [" + typeName + "]..." + RESET);
-                    String rawJobs = getJobsRaw(phpSessId, nickChay, currentType);
-                    jobs = parseJobArray(rawJobs);
-                    if (jobs == null && rawJobs != null) {
-                        String mess = extractJsonString(rawJobs, "mess");
-                        System.out.println(LY + "[!] Thông báo [" + typeLabel + "]: " + (mess != null ? mess : rawJobs) + RESET);
-                        if (!"normal_only".equals(runMode) && "vip".equals(currentType) && isNoJobMessage(mess)) {
-                            System.out.println(LC + "[→] Hết job VIP, chuyển sang Thường..." + RESET);
-                            currentType = "normal";
-                            normalCyclesSinceVipCheck = 0;
-                            continue;
-                        }
-                        String lowMess = (mess != null ? mess : "").toLowerCase(Locale.ROOT);
-                        if (lowMess.contains("cấu hình") || lowMess.contains("lỗi")) {
-                            consecutiveErrors++;
-                            if (consecutiveErrors >= maxErrors) {
-                                System.out.println("\n" + LR + "[X] Lỗi cấu hình. Dừng tool!" + RESET);
-                                break;
-                            }
-                        }
-                        countdown(10, "Chờ hệ thống cấp job mới");
-                        continue;
-                    }
-                }
-
-                if (jobs != null && !jobs.isEmpty()) {
-                    if ("normal".equals(currentType)) {
-                        normalCyclesSinceVipCheck++;
-                    }
-
-                    System.out.println(LG + "[✓] Có " + BOLD + jobs.size() + RESET + LG + " nhiệm vụ [" + typeLabel + "] cần xử lý!" + RESET);
-                    List<String> idList = new ArrayList<>();
-                    List<JobItem> currentBatch = new ArrayList<>();
-
-                    for (int index = 1; index <= jobs.size(); index++) {
-                        Map<String, String> job = jobs.get(index - 1);
-                        String postId = firstNonEmpty(job.get("idpost"), job.get("id"));
-                        String[] uidAndLink = extractRealUid(job);
-                        String realUid = uidAndLink[0];
-                        String linkFull = uidAndLink[1];
-
-                        if (!postId.isEmpty()) {
-                            idList.add(postId);
-                            currentBatch.add(new JobItem(postId, realUid, linkFull));
-                            System.out.println("\n" + LC + "[" + typeLabel + " " + index + "/" + jobs.size() + "]" + RESET +
-                                    " " + W + "Chuẩn bị làm job: " + LY + "@" + (realUid.isEmpty() ? "unknown" : realUid) + RESET);
-
-                            if (forceStopBeforeJob && !didInitialForceStop) {
-                                forceStopTiktok(tiktokPkg, 0.8);
-                                didInitialForceStop = true;
-                            }
-
-                            System.out.println("    " + W + "Mở TikTok VN: " + LY + "@" + (realUid.isEmpty() ? "unknown" : realUid) + RESET);
-                            openTiktok(realUid, tiktokPkg);
-
-                            if (!didFirstJobWarmup) {
-                                didFirstJobWarmup = true;
-                                if (firstJobWait > 0) {
-                                    countdown(firstJobWait, "Chờ mở TikTok lần đầu [" + typeLabel + "]");
-                                } else if (jobDelay > 0) {
-                                    countdown(jobDelay, "Chờ Follow [" + typeLabel + "]");
-                                }
-                            } else {
-                                countdown(jobDelay, "Chờ Follow [" + typeLabel + "]");
-                            }
-
-                            if (adbConnected && autoFollow) {
-                                findAndClickFollow();
-                            }
-                        }
-
-                        if (idList.size() == gomXu || index == jobs.size()) {
-                            if (idList.isEmpty()) {
-                                continue;
-                            }
-                            String idStr = String.join(",", idList);
-                            System.out.println("\n" + LY + "[⚡] Gom xu [" + typeLabel + "] cho " + idList.size() + " nhiệm vụ..." + RESET);
-                            String claimJson = claimCoinsRaw(phpSessId, idStr, nickChay, currentType);
-
-                            boolean success = false;
-                            String mess = "";
-                            if (claimJson != null) {
-                                mess = extractJsonString(claimJson, "mess");
-                                if (mess == null) {
-                                    mess = "";
-                                }
-                                String low = mess.toLowerCase(Locale.ROOT);
-                                String soduVal = firstNonEmpty(extractJsonScalar(claimJson, "sodu"), extractJsonScalar(claimJson, "xu"));
-                                if (low.contains("thành công") || low.contains("nhận được") || low.contains("đã nhận") || !soduVal.isEmpty()) {
-                                    success = true;
-                                }
-                            }
-
-                            if (success) {
-                                consecutiveErrors = 0;
-                                int claimedCount = idList.size();
-                                totalSuccessJobs += claimedCount;
-                                if ("vip".equals(currentType)) {
-                                    vipSuccessJobs += claimedCount;
-                                } else {
-                                    normalSuccessJobs += claimedCount;
-                                }
-
-                                String soduRaw = extractJsonScalar(claimJson, "sodu");
-                                String xuRaw = extractJsonScalar(claimJson, "xu");
-                                if (soduRaw != null) {
-                                    totalXu = parseLongOrDefault(soduRaw, totalXu);
-                                } else if (xuRaw != null) {
-                                    totalXu = parseLongOrDefault(xuRaw, totalXu);
-                                } else {
-                                    long newXu = refreshBalance(accessToken);
-                                    if (newXu > 0) {
-                                        totalXu = newXu;
-                                    }
-                                }
-
-                                System.out.println(LG + "╔════════════════════ THÀNH CÔNG [" + typeLabel + "] ════════════════════╗" + RESET);
-                                System.out.println(LG + "║ " + W + mess + RESET);
-                                System.out.println(LG + "║ " + G + "• Hoàn thành: " + LY + BOLD + totalSuccessJobs + RESET + G + " jobs " +
-                                        "(VIP: " + LY + vipSuccessJobs + G + " | Thường: " + LY + normalSuccessJobs + G + ")" + RESET);
-                                System.out.println(LG + "║ " + G + "• Số dư ACC : " + LY + BOLD + String.format("%,d", totalXu) + RESET + G + " Xu" + RESET);
-                                System.out.println(LG + "╚═════════════════════════════════════════════════════════════════╝" + RESET);
-                            } else {
-                                consecutiveErrors++;
-                                System.out.println(LR + "[!] Gom xu [" + typeLabel + "] lỗi: " + (mess.isEmpty() ? "Không rõ" : mess) +
-                                        " (" + consecutiveErrors + "/" + maxErrors + ")" + RESET);
-                                failedQueues.get(currentType).addAll(currentBatch);
-                            }
-
-                            if (consecutiveErrors >= maxErrors) {
-                                System.out.println("\n" + LR + "[X] Gặp lỗi " + consecutiveErrors + " lần liên tiếp. Dừng tool!" + RESET);
-                                return;
-                            }
-
-                            idList.clear();
-                            currentBatch.clear();
-                            countdown(2, "Chờ đợt gom tiếp theo");
-                        }
-                    }
-
-                    if ("vip_cycle".equals(runMode) && "normal".equals(currentType)) {
-                        currentType = "vip";
-                    }
-                } else {
-                    if (!"normal_only".equals(runMode) && "vip".equals(currentType)) {
-                        System.out.println(LC + "[→] Tạm hết job VIP, chuyển sang Thường..." + RESET);
-                        currentType = "normal";
-                        normalCyclesSinceVipCheck = 0;
-                        continue;
-                    }
-                    countdown(15, "Tạm hết job, đang nghỉ");
-                }
-            }
-        } catch (RuntimeException ex) {
-            if (ex.getCause() instanceof InterruptedException) {
-                System.out.println("\n\n" + LY + "[!] Đã dừng tool (Ctrl+C). ADB vẫn giữ nguyên." + RESET);
-                int remFailed = failedQueues.get("vip").size() + failedQueues.get("normal").size();
-                if (remFailed > 0) {
-                    System.out.println(LY + "[i] Còn " + remFailed + " job lỗi trong hàng đợi." + RESET);
-                }
-                System.out.println(LG + "[✓] Hoàn thành: " + BOLD + totalSuccessJobs + RESET + " jobs " +
-                        "(VIP: " + vipSuccessJobs + " | Thường: " + normalSuccessJobs + ")");
-                System.out.println(LG + "[✓] Số dư cuối: " + BOLD + String.format("%,d", totalXu) + " Xu" + RESET);
-            } else {
-                throw ex;
-            }
+    private void recycleQuiet(AccessibilityNodeInfo root) {
+        try {
+            root.recycle();
+        } catch (Exception ignored) {
         }
     }
 }
