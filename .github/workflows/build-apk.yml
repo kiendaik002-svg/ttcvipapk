@@ -1,51 +1,470 @@
-name: Build 32-bit APK
+package com.kiendaik.ktool;
 
-on:
-  push:
-    branches: [ "main" ]
-  workflow_dispatch:
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.SystemClock;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
+public class TtcWorker {
 
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+    public interface Listener {
+        void onLog(String message);
+        void onFinished(String reason);
+    }
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
+    public static final String BASE_URL = "https://tuongtaccheo.com";
+    public static final String TIKTOK_VN_PKG = "com.ss.android.ugc.trill";
+    public static final String TIKTOK_GLOBAL_PKG = "com.zhiliaoapp.musically";
 
-      - name: Ensure Android SDK & Build Tools
-        env:
-          ANDROID_HOME: /usr/local/lib/android/sdk
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-        run: |
-          mkdir -p "$ANDROID_HOME"
-          if [ ! -d "$ANDROID_HOME/cmdline-tools/latest" ]; then
-            mkdir -p /tmp/cmdline
-            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline/tools.zip
-            unzip -q /tmp/cmdline/tools.zip -d /tmp/cmdline
-            mkdir -p "$ANDROID_HOME/cmdline-tools"
-            mv /tmp/cmdline/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
-          fi
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+    private static final String VIP_GET = BASE_URL + "/tiktok/kiemtien/subcheovip/getpost.php";
+    private static final String VIP_CLAIM = BASE_URL + "/tiktok/kiemtien/subcheovip/nhantien.php";
+    private static final String NORMAL_GET = BASE_URL + "/tiktok/kiemtien/subcheo/getpost.php";
+    private static final String NORMAL_CLAIM = BASE_URL + "/tiktok/kiemtien/subcheo/nhantien.php";
 
-      - name: Build Debug APK
-        env:
-          ANDROID_HOME: /usr/local/lib/android/sdk
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-        run: |
-          gradle assembleDebug --stacktrace
-          echo "=== Found APK files ==="
-          find app/build/outputs/apk -type f -name "*.apk" -print
+    private static final String UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ktool-ttc-armeabi-v7a-debug
-          path: app/build/outputs/apk/**/*.apk
+    private final Context context;
+    private final String accessToken;
+    private final String nickChay;
+    private final String tiktokPkg;
+    private final String runMode; // "vip_cycle", "vip_first", "normal_only"
+    private final int firstJobWaitSec;
+    private final int delaySec;
+    private final int gomXu;
+    private final Listener listener;
+
+    private volatile boolean running = true;
+    private String phpSessId = "";
+
+    // Constructor gọn giữ tương thích nhanh
+    public TtcWorker(Context context, String token, boolean isVip, int delaySec, Listener listener) {
+        this(
+                context,
+                token,
+                "",
+                TIKTOK_VN_PKG,
+                isVip ? "vip_cycle" : "normal_only",
+                10,
+                delaySec,
+                8,
+                listener
+        );
+    }
+
+    // Constructor đầy đủ tham số như t7.py
+    public TtcWorker(
+            Context context,
+            String accessToken,
+            String nickChay,
+            String tiktokPkg,
+            String runMode,
+            int firstJobWaitSec,
+            int delaySec,
+            int gomXu,
+            Listener listener
+    ) {
+        this.context = context.getApplicationContext();
+        this.accessToken = accessToken == null ? "" : accessToken.trim();
+        this.nickChay = nickChay == null ? "" : nickChay.trim();
+        this.tiktokPkg = (tiktokPkg == null || tiktokPkg.trim().isEmpty()) ? TIKTOK_VN_PKG : tiktokPkg.trim();
+        this.runMode = (runMode == null || runMode.trim().isEmpty()) ? "vip_cycle" : runMode.trim();
+        this.firstJobWaitSec = Math.max(0, firstJobWaitSec);
+        this.delaySec = Math.max(2, delaySec);
+        this.gomXu = Math.min(8, Math.max(1, gomXu));
+        this.listener = listener;
+    }
+
+    public void stop() {
+        running = false;
+        FollowAccessibilityService svc = FollowAccessibilityService.getInstance();
+        if (svc != null) {
+            svc.disarmFollowAction();
+        }
+    }
+
+    public void runLoop() {
+        try {
+            if (accessToken.isEmpty()) {
+                listener.onFinished("Access Token trống!");
+                return;
+            }
+
+            listener.onLog("Đang đăng nhập token TTC...");
+            JSONObject loginJson = loginWithToken(accessToken);
+            if (loginJson == null || !"success".equalsIgnoreCase(loginJson.optString("status"))) {
+                String msg = loginJson != null ? loginJson.optString("mess", "Đăng nhập thất bại") : "Không phản hồi từ server";
+                listener.onFinished("Lỗi đăng nhập TTC: " + msg);
+                return;
+            }
+
+            JSONObject userData = loginJson.optJSONObject("data");
+            String username = userData != null ? userData.optString("user", "ACC") : "ACC";
+            long balance = userData != null ? userData.optLong("sodu", 0L) : 0L;
+            listener.onLog("Đăng nhập OK: " + username.toUpperCase(Locale.ROOT) + " | Số dư: " + balance + " xu");
+
+            String currentType = "normal_only".equals(runMode) ? "normal" : "vip";
+            int normalCycles = 0;
+            int totalDone = 0;
+            boolean didFirstWarmup = false;
+
+            while (running) {
+                if ("vip_first".equals(runMode) && "normal".equals(currentType) && normalCycles >= 5) {
+                    currentType = "vip";
+                    normalCycles = 0;
+                    listener.onLog("Kiểm tra lại job VIP...");
+                }
+
+                String label = "vip".equals(currentType) ? "VIP" : "THƯỜNG";
+                listener.onLog("Đang lấy danh sách job [" + label + "]...");
+
+                String jobsRaw = getJobsRaw(currentType);
+                List<JobItem> jobs = parseJobs(jobsRaw);
+
+                if (jobs.isEmpty()) {
+                    if (!"normal_only".equals(runMode) && "vip".equals(currentType) && isNoJobText(jobsRaw)) {
+                        listener.onLog("Hết job VIP, chuyển sang Thường...");
+                        currentType = "normal";
+                        normalCycles = 0;
+                        continue;
+                    }
+                    listener.onLog("Chưa có job [" + label + "], chờ 8s...");
+                    sleepInterruptible(8000L);
+                    if ("vip_cycle".equals(runMode) && "normal".equals(currentType)) {
+                        currentType = "vip";
+                    }
+                    continue;
+                }
+
+                if ("normal".equals(currentType)) {
+                    normalCycles++;
+                }
+
+                List<String> batchIds = new ArrayList<>();
+                for (int i = 0; i < jobs.size() && running; i++) {
+                    JobItem job = jobs.get(i);
+                    FollowAccessibilityService svc = FollowAccessibilityService.getInstance();
+                    if (svc == null) {
+                        listener.onFinished("Dịch vụ Trợ năng chưa bật!");
+                        return;
+                    }
+
+                    listener.onLog("[" + label + " " + (i + 1) + "/" + jobs.size() + "] Mở @" + job.uid);
+                    svc.armFollowAction();
+                    openTikTokProfile(job.uid);
+
+                    long waitMs = !didFirstWarmup && firstJobWaitSec > 0
+                            ? firstJobWaitSec * 1000L
+                            : delaySec * 1000L;
+                    didFirstWarmup = true;
+
+                    long deadline = SystemClock.elapsedRealtime() + waitMs;
+                    while (running && !svc.isFollowClicked() && SystemClock.elapsedRealtime() < deadline) {
+                        SystemClock.sleep(250L);
+                    }
+                    svc.disarmFollowAction();
+
+                    if (!running) break;
+
+                    if (svc.isFollowClicked()) {
+                        batchIds.add(job.id);
+                        listener.onLog("Đã follow @" + job.uid + " (" + batchIds.size() + "/" + gomXu + ")");
+                    } else {
+                        listener.onLog("Bỏ qua @" + job.uid + " (chưa bấm được Follow)");
+                    }
+
+                    boolean isBatchFull = batchIds.size() >= gomXu;
+                    boolean isLastJob = (i == jobs.size() - 1);
+
+                    if ((isBatchFull || isLastJob) && !batchIds.isEmpty()) {
+                        String joinedIds = joinComma(batchIds);
+                        listener.onLog("Gom xu [" + label + "] cho " + batchIds.size() + " job...");
+                        JSONObject claimRes = claimCoins(currentType, joinedIds);
+                        if (claimRes != null && isClaimSuccess(claimRes)) {
+                            totalDone += batchIds.size();
+                            if (claimRes.has("sodu")) {
+                                balance = claimRes.optLong("sodu", balance);
+                            } else if (claimRes.has("xu")) {
+                                balance = claimRes.optLong("xu", balance);
+                            }
+                            listener.onLog("Nhận xu OK! Tổng: " + totalDone + " job | Số dư: " + balance + " xu");
+                        } else {
+                            String errMess = claimRes != null ? claimRes.optString("mess", "Chưa duyệt/lỗi") : "Lỗi mạng";
+                            listener.onLog("Gom xu [" + label + "]: " + errMess);
+                        }
+                        batchIds.clear();
+                        sleepInterruptible(1500L);
+                    }
+                }
+
+                if ("vip_cycle".equals(runMode) && "normal".equals(currentType)) {
+                    currentType = "vip";
+                }
+            }
+
+            listener.onFinished("Đã dừng tool. Hoàn thành: " + totalDone + " job | Số dư: " + balance + " xu");
+        } catch (Exception e) {
+            listener.onFinished("Lỗi worker: " + e.getMessage());
+        }
+    }
+
+    private JSONObject loginWithToken(String token) {
+        String body = "access_token=" + urlEncode(token);
+        String resp = httpPost(BASE_URL + "/logintoken.php", body, true);
+        if (resp == null || resp.trim().isEmpty()) return null;
+        try {
+            return new JSONObject(resp.trim());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String getJobsRaw(String type) {
+        String base = "vip".equals(type) ? VIP_GET : NORMAL_GET;
+        String url = nickChay.isEmpty() ? base : (base + "?nickchay=" + urlEncode(nickChay));
+        return httpGet(url);
+    }
+
+    private JSONObject claimCoins(String type, String joinedIds) {
+        String claimUrl = "vip".equals(type) ? VIP_CLAIM : NORMAL_CLAIM;
+        StringBuilder sb = new StringBuilder();
+        sb.append("id=").append(urlEncode(joinedIds));
+        if (!nickChay.isEmpty()) {
+            sb.append("&nickchay=").append(urlEncode(nickChay));
+        }
+        String resp = httpPost(claimUrl, sb.toString(), false);
+        if (resp == null || resp.trim().isEmpty()) return null;
+        try {
+            return new JSONObject(resp.trim());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean isClaimSuccess(JSONObject res) {
+        String mess = res.optString("mess", "").toLowerCase(Locale.ROOT);
+        return mess.contains("thành công")
+                || mess.contains("nhận được")
+                || mess.contains("đã nhận")
+                || res.has("sodu")
+                || res.has("xu");
+    }
+
+    private boolean isNoJobText(String raw) {
+        if (raw == null) return false;
+        String low = raw.toLowerCase(Locale.ROOT);
+        return low.contains("hết nhiệm vụ")
+                || low.contains("hết job")
+                || low.contains("chưa có nhiệm vụ")
+                || low.contains("không có nhiệm vụ")
+                || low.contains("tạm hết");
+    }
+
+    private List<JobItem> parseJobs(String raw) {
+        List<JobItem> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+
+        String trimmed = raw.trim();
+        try {
+            if (trimmed.startsWith("[")) {
+                JSONArray arr = new JSONArray(trimmed);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    JobItem item = fromJsonObject(obj);
+                    if (item != null) out.add(item);
+                }
+            } else if (trimmed.startsWith("{")) {
+                JSONObject root = new JSONObject(trimmed);
+                JSONArray arr = root.optJSONArray("data");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JobItem item = fromJsonObject(arr.optJSONObject(i));
+                        if (item != null) out.add(item);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private JobItem fromJsonObject(JSONObject obj) {
+        if (obj == null) return null;
+        String id = firstNonEmpty(
+                obj.optString("idpost", ""),
+                obj.optString("id", "")
+        );
+        String uid = firstNonEmpty(
+                obj.optString("username", ""),
+                obj.optString("nick", ""),
+                obj.optString("uid_tiktok", ""),
+                obj.optString("id_tiktok", ""),
+                obj.optString("uid", "")
+        );
+        String link = firstNonEmpty(
+                obj.optString("link", ""),
+                obj.optString("chia_se", "")
+        );
+        if (uid.isEmpty() && !link.isEmpty()) {
+            Matcher m = Pattern.compile("tiktok\\.com/@([^/?&]+)").matcher(link);
+            if (m.find()) {
+                uid = m.group(1);
+            }
+        }
+        uid = uid.replaceFirst("^@", "").trim();
+        if (id.isEmpty() || uid.isEmpty()) return null;
+        return new JobItem(id.trim(), uid);
+    }
+
+    private void openTikTokProfile(String username) {
+        String clean = username.replaceFirst("^@", "").trim();
+        try {
+            Uri deepLink = Uri.parse("snssdk1233://user/profile/" + clean);
+            Intent intent = new Intent(Intent.ACTION_VIEW, deepLink);
+            intent.setPackage(tiktokPkg);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+        } catch (Exception e) {
+            Uri webUri = Uri.parse("https://www.tiktok.com/@" + clean);
+            Intent fallback = new Intent(Intent.ACTION_VIEW, webUri);
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(fallback);
+        }
+    }
+
+    private String httpGet(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
+            if (!phpSessId.isEmpty()) {
+                conn.setRequestProperty("Cookie", "PHPSESSID=" + phpSessId);
+            }
+            return readStream(conn);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private String httpPost(String urlStr, String formBody, boolean captureSession) {
+        HttpURLConnection conn = null;
+        try {
+            byte[] data = formBody.getBytes(StandardCharsets.UTF_8);
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+            conn.setRequestProperty("Content-Length", String.valueOf(data.length));
+            if (!phpSessId.isEmpty()) {
+                conn.setRequestProperty("Cookie", "PHPSESSID=" + phpSessId);
+            }
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(data);
+                os.flush();
+            }
+
+            if (captureSession) {
+                extractPhpSessId(conn);
+            }
+            return readStream(conn);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void extractPhpSessId(HttpURLConnection conn) {
+        List<String> cookies = conn.getHeaderFields().get("Set-Cookie");
+        if (cookies == null) {
+            cookies = conn.getHeaderFields().get("set-cookie");
+        }
+        if (cookies == null) return;
+        for (String c : cookies) {
+            Matcher m = Pattern.compile("PHPSESSID=([^;\\s]+)").matcher(c);
+            if (m.find()) {
+                phpSessId = m.group(1);
+                return;
+            }
+        }
+    }
+
+    private String readStream(HttpURLConnection conn) throws Exception {
+        int code = conn.getResponseCode();
+        BufferedReader br = new BufferedReader(
+                new InputStreamReader(
+                        code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream(),
+                        StandardCharsets.UTF_8),
+                2048);
+        StringBuilder sb = new StringBuilder(256);
+        String line;
+        while ((line = br.readLine()) != null) {
+            sb.append(line);
+        }
+        br.close();
+        return sb.toString();
+    }
+
+    private static String joinComma(List<String> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(items.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static String firstNonEmpty(String a, String b) {
+        return (a != null && !a.trim().isEmpty()) ? a.trim() : ((b != null) ? b.trim() : "");
+    }
+
+    private static String urlEncode(String s) {
+        try {
+            return URLEncoder.encode(s, "UTF-8");
+        } catch (Exception e) {
+            return s;
+        }
+    }
+
+    private void sleepInterruptible(long ms) {
+        long end = SystemClock.elapsedRealtime() + ms;
+        while (running && SystemClock.elapsedRealtime() < end) {
+            SystemClock.sleep(200L);
+        }
+    }
+
+    private static final class JobItem {
+        final String id;
+        final String uid;
+
+        JobItem(String id, String uid) {
+            this.id = id;
+            this.uid = uid;
+        }
+    }
+}
